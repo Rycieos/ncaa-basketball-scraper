@@ -25,7 +25,7 @@ class PbPGui(gui.Gui):
         self.div_label = tkinter.Label(self, text="Division")
         self.div_label.grid(column=0, row=2)
         self.div_var = tkinter.StringVar(self)
-        self.div_picker = tkinter.OptionMenu(self, self.div_var, "d1", "d2", "d3")
+        self.div_picker = tkinter.OptionMenu(self, self.div_var, "1", "2", "3")
         self.div_picker.grid(column=1, row=2)
 
         self.header_label = tkinter.Label(self, text="Options:")

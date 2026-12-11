@@ -27,7 +27,7 @@ def main():
     parser.add_argument(
         "division",
         type=str,
-        help="Division to lookup games in. Eg: d3.",
+        help="Division to lookup games in. Eg: 3.",
     )
     parser.add_argument(
         "start_date",

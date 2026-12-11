@@ -11,12 +11,10 @@ import aiohttp
 from ncaa_basketball.util import get_url
 
 gamelist_url = (
-    "https://data.ncaa.com/casablanca/scoreboard/basketball-men/{}/{}/scoreboard.json"
+    'https://sdataprod.ncaa.com/?meta=GetContests_web&extensions=%7B"persistedQuery":%7B"version":1,"sha256Hash":"4bcb5e6432fa9da365c0c19af01b1f9015cc7eb5c21e7af2dba308784a166df7"%7D%7D&queryName=GetContests_web&variables=%7B"sportCode":"MBB","division":{},"seasonYear":{},"contestDate":"{}"%7D'
 )
 
-# gameinfo_url = "https://data.ncaa.com/casablanca/game/{}/gameInfo.json"
-# boxscore_url = "https://data.ncaa.com/casablanca/game/{}/boxscore.json"
-play_by_play_url = "https://data.ncaa.com/casablanca/game/{}/pbp.json"
+play_by_play_url = 'https://sdataprod.ncaa.com/?meta=NCAA_GetGamecenterPbpBasketballById_web&extensions=%7B"persistedQuery":%7B"version":1,"sha256Hash":"6b1232714a3598954c5bacabc0f81570e16d6ee017c9a6b93b601a3d40dafb98"%7D%7D&variables=%7B"contestId":"{}"%7D'
 
 foul_capture = re.compile(r".*?'s ?([^\)]+) \((.+) draws the foul\)")
 player_capture = re.compile(r".*?(?:'s ?|-)(.+)")
@@ -39,15 +37,21 @@ async def get_game_list(
     for i in range(delta.days + 1):
         day = start_date + timedelta(days=i)
 
+        # The API needs the season, even though it should be able to figure it
+        # out from the date. It uses the start year of the season as the key,
+        # so simply shift backward by longer than the length of the season to
+        # find when it started.
+        season = (day - timedelta(days=150)).strftime("%Y")
+
         data = json.loads(
             await get_url(
-                session, gamelist_url.format(division, day.strftime("%Y/%m/%d"))
+                session, gamelist_url.format(division, season, day.strftime("%m/%d/%Y"))
             )
         )
 
-        gamelist = data.get("games", [])
+        gamelist = data.get("data", {}).get("contests", [])
         for game in gamelist:
-            games.add(game["game"]["url"].removeprefix("/game/"))
+            games.add(game["url"].removeprefix("/game/"))
 
     return games
 
@@ -57,24 +61,25 @@ async def get_pbp_data(
     session: aiohttp.ClientSession, game_id: str
 ) -> AsyncIterator[List[Dict[str, str]]]:
     data = json.loads(await get_url(session, play_by_play_url.format(game_id)))
+    data = data.get("data", {}).get("playbyplay", {})
 
     game_data = dict()
     game_data["gameID"] = game_id
 
-    for team in data.get("meta", {}).get("teams", {}):
-        if team["homeTeam"] == "true":
-            game_data["homeTeamID"] = team["id"]
-            game_data["homeTeamName"] = team["shortName"]
+    for team in data.get("teams", {}):
+        if team["isHome"]:
+            game_data["homeTeamID"] = team["teamId"]
+            game_data["homeTeamName"] = team["nameShort"]
         else:
-            game_data["visitorTeamID"] = team["id"]
-            game_data["visitorTeamName"] = team["shortName"]
+            game_data["visitorTeamID"] = team["teamId"]
+            game_data["visitorTeamName"] = team["nameShort"]
 
     periods = data.get("periods", {})
 
     for period in periods:
         events = list()
         game_data["period"] = period["periodNumber"]
-        for event in period["playStats"]:
+        for event in period["playbyplayStats"]:
             events.append(event | game_data)
 
         yield events
@@ -100,25 +105,22 @@ def expand_pbp_data(events: List[Dict[str, str]], mirror: bool) -> List[Dict[str
         else:
             event["score"] = previous_score
 
-        event["homeScore"], event["visitorScore"] = event["score"].split("-")
+        if event["clock"]:
+            time = event["clock"].split(":")
+            event["timeSeconds"] = str(int(time[0]) * 60 + int(time[1]))
 
-        time = event["time"].split(":")
-        event["timeSeconds"] = str(int(time[0]) * 60 + int(time[1]))
-
-        if text := event["homeText"]:
+        if event["isHome"] and (text := event["homeText"]):
             event["eventType"], event["shotMade"], with_player = get_event_type(text)
             if with_player:
                 event["homePlayer"], event["visitorPlayer"] = get_player_from_event(
                     text, event["homeTeamName"]
                 )
-            event["isHomeEvent"] = "TRUE"
         elif text := event["visitorText"]:
             event["eventType"], event["shotMade"], with_player = get_event_type(text)
             if with_player:
                 event["visitorPlayer"], event["homePlayer"] = get_player_from_event(
                     text, event["visitorTeamName"]
                 )
-            event["isHomeEvent"] = "FALSE"
 
         if player := event.get("homePlayer"):
             if "Subbing out" in event["homeText"]:
@@ -205,10 +207,7 @@ def expand_pbp_data(events: List[Dict[str, str]], mirror: bool) -> List[Dict[str
                 else:
                     mirrored_event[k] = v
 
-            if mirrored_event.get("isHomeEvent") == "TRUE":
-                mirrored_event["isHomeEvent"] = "FALSE"
-            elif mirrored_event.get("isHomeEvent") == "FALSE":
-                mirrored_event["isHomeEvent"] = "TRUE"
+            mirrored_event["isHome"] = not mirrored_event.get("isHome")
 
             mirrored_event["isMirroredEvent"] = "TRUE"
             results.append(mirrored_event)
@@ -223,10 +222,8 @@ def get_event_type(event: str) -> Tuple[str, str, bool]:
 
     if event.startswith("subbing"):
         event_type = "Sub"
-    elif "turnover" in event or "steal" in event:
+    elif any([x in event for x in ["turnover", "steal", "possesion", "possession"]]):
         event_type = "Turnover"
-    elif "assist" in event:
-        event_type = "Assist"
     elif "rebound" in event:
         event_type = "Rebound"
     elif "block" in event:
@@ -234,24 +231,26 @@ def get_event_type(event: str) -> Tuple[str, str, bool]:
     elif event.startswith("end of"):
         event_type = "End of period"
         with_player = False
-    elif event.startswith("free throw"):
+    elif "free throw" in event:
         event_type = "Free throw"
         shot_made = "TRUE"
-    elif event.startswith("layup"):
+    elif "layup" in event:
         event_type = "Layup"
         shot_made = "TRUE"
-    elif event.startswith("2 pointer"):
+    elif "2 point" in event or "two point" in event:
         event_type = "2 pointer"
         shot_made = "TRUE"
-    elif event.startswith("3 pointer"):
+    elif "3 point" in event or "three point" in event:
         event_type = "3 pointer"
         shot_made = "TRUE"
-    elif event.startswith("jumper"):
+    elif "jump" in event:
         event_type = "Jumper"
         shot_made = "TRUE"
-    elif event.startswith("slam dunk"):
+    elif "dunk" in event:
         event_type = "Dunk"
         shot_made = "TRUE"
+    elif "assist" in event:
+        event_type = "Assist"
     elif "time out" in event or "timeout" in event:
         with_player = False
         if "short" in event or "30" in event:
@@ -260,7 +259,7 @@ def get_event_type(event: str) -> Tuple[str, str, bool]:
             event_type = "Media timeout"
         else:
             event_type = "Full timeout"
-    elif "foul " in event:
+    elif "foul" in event:
         if "offensive" in event:
             event_type = "Offensive foul"
         elif "technical" in event:
@@ -271,7 +270,7 @@ def get_event_type(event: str) -> Tuple[str, str, bool]:
         print("WARNING: Unknown event type: '{}'".format(event))
         event_type = ""
 
-    if shot_made == "TRUE" and "missed" in event:
+    if shot_made == "TRUE" and ("missed" in event or "misses" in event):
         shot_made = "FALSE"
 
     return (event_type, shot_made, with_player)
