@@ -39,4 +39,4 @@ the command line version or develop it by following these steps:
 
   * For the play by play scraper:
    `pyinstaller ncaa_basketball/play_by_play_gui.py --paths=./ncaa_basketball
-      --hidden-import babel.numbers ---onefile --windowed`
+      --hidden-import babel.numbers --onefile --windowed`
